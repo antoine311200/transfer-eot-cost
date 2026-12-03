@@ -71,6 +71,7 @@ def plot_steps(out, d):
         ax.set_yscale("log")
         ax.set_xticks(list(runs))
         ax.set_xticklabels([str(N) for N in runs])
+        ax.xaxis.set_minor_locator(plt.NullLocator())
         ax.set_xlabel("number of steps $N$")
         ax.set_title(title)
     axes[0].legend(fontsize=6.5)

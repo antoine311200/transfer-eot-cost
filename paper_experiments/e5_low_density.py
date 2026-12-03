@@ -46,7 +46,7 @@ from paper_experiments.generative import STYLE, iteration_times, parse_overrides
 LEARNED = {"tilting": dict(), "onestep": dict(iterations=1)}
 LOCAL_STYLE = {
     "tilting": STYLE["tilting"],
-    "onestep": dict(label="one step ($N = 1$)", color="#E08A2E"),
+    "onestep": dict(label="one step ($N = 1$)", color="#744CC0"),
     "oracle": dict(label="one-shot, exact weights", color="#3468DE"),
 }
 
