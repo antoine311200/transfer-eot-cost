@@ -202,6 +202,28 @@ def moment_errors(prob: GaussianProblem, m: np.ndarray, S: np.ndarray, m_ref: np
 # compute
 # ---------------------------------------------------------------------------
 
+def projected_w2_rel(S: np.ndarray, d: int, mean1: np.ndarray, S1: np.ndarray) -> float:
+    """Coupling error: relative W2 error of the KL projection of N(., S) onto Pi(mu_1, nu_1).
+
+    The projection is a separable tilt, so it keeps the cross block of the precision matrix and only
+    corrects the marginals: this error measures the coupling (latent cost) alone. It must be read together
+    with the marginal error (marginal_w2_rel): every separable tilt of pi_0, including pi_0 itself, projects
+    exactly onto pi_1 (tilting relation) and has a coupling error of 0.
+    """
+    try:
+        P = gaussian_transfer(cross_precision(S, d), S1[:d, :d], S1[d:, d:])
+    except (AssertionError, np.linalg.LinAlgError):
+        return float("nan")
+    return float(np.sqrt(max(gaussian_w2_sq(mean1, P, mean1, S1), 0.0)) / np.sqrt(np.trace(S1)))
+
+
+def marginal_w2_rel(mean: np.ndarray, S: np.ndarray, d: int, mean1: np.ndarray, S1: np.ndarray) -> float:
+    """Marginal error: sqrt(W2(mu_hat, mu_1)^2 + W2(nu_hat, nu_1)^2) / sqrt(tr S1) for the Gaussian fits."""
+    X, Y = slice(0, d), slice(d, 2 * d)
+    w2 = sum(max(gaussian_w2_sq(mean[b], S[b, b], mean1[b], S1[b, b]), 0.0) for b in (X, Y))
+    return float(np.sqrt(w2) / np.sqrt(np.trace(S1)))
+
+
 def compute_problem(prob: GaussianProblem, out: str):
     base = prob.baselines()
     m1 = prob.mean1()
@@ -234,13 +256,16 @@ def compute_method(prob: GaussianProblem, method: str, budget: str, out: str, se
     z = np.concatenate([res["x"], res["y"]], axis=1)
     mean, cov = z.mean(0), np.cov(z.T)
     final = moment_errors(prob, mean, cov, prob.mean1(), prob.S1)
+    final["w2_proj_rel"] = projected_w2_rel(cov, prob.d, prob.mean1(), prob.S1)
+    final["w2_marg_rel"] = marginal_w2_rel(mean, cov, prob.d, prob.mean1(), prob.S1)
     path_arrays = rows_to_arrays(res["rows"])
     data = dict(mean=mean, cov=cov, x=res["x"][:5000], y=res["y"][:5000], seconds=res["seconds"], budget=budget,
                 **{f"final_{k}": v for k, v in final.items()},
                 **{f"path_{k}": v for k, v in path_arrays.items()})
     save_data(out, f"e3_d{prob.d}_{method}", **data)
-    print(f"[e3] d={prob.d:3d} {method:10s} W2_rel={final['w2_rel']:.4f}  corr_err={final['corr_err']:.4f}  "
-          f"latent_err={final['latent_err']:.3f}  ({res['seconds']:.0f}s)")
+    print(f"[e3] d={prob.d:3d} {method:10s} W2_rel={final['w2_rel']:.4f}  (marginals {final['w2_marg_rel']:.4f}, "
+          f"coupling {final['w2_proj_rel']:.4f})  corr_err={final['corr_err']:.4f}  latent_err={final['latent_err']:.3f}"
+          f"  ({res['seconds']:.0f}s)")
     print("      diagnostics: " + "  ".join(f"{k}={final[k]:.3f}" for k in final if k.startswith(("mean_", "var_", "cond_"))))
     return data
 
@@ -361,6 +386,37 @@ def plot_dimension(out):
     plt.close(fig)
 
 
+def final_errors(out, d, m):
+    """(plan, marginal, coupling) relative W2 errors of method m in dimension d (NaN if not run).
+
+    The closed-form baselines have the exact marginals, so their error is a pure coupling error. Errors
+    of files written before the decomposition was added are recomputed from the saved moments.
+    """
+    P = load_data(out, f"e3_d{d}_problem")
+    if m in CLOSED_FORM:
+        return P[f"{m}_w2_rel"], 0.0, P[f"{m}_w2_rel"]
+    if not os.path.exists(os.path.join(out, "data", f"e3_d{d}_{m}.npz")):
+        return (float("nan"),) * 3
+    D = load_data(out, f"e3_d{d}_{m}")
+    marg = D.get("final_w2_marg_rel", marginal_w2_rel(D["mean"], D["cov"], d, P["mean1"], P["S1"]))
+    coup = D.get("final_w2_proj_rel", projected_w2_rel(D["cov"], d, P["mean1"], P["S1"]))
+    return D["final_w2_rel"], marg, coup
+
+
+def print_summary(out):
+    """Rows of the paper's table: relative W2 error of the plan, of its marginals, and of its coupling."""
+    dims = _available(out)
+    if not dims:
+        return
+    rows = [("same correlation", "copula"), ("quadratic cost", "quadratic")] + \
+           [(STYLE[m]["label"], m) for m in ("particles", "notilt", "tilting")]
+    print(f"[e3] summary (d = {', '.join(map(str, dims))}): W2 of the plan | of the marginals | of the coupling")
+    for label, m in rows:
+        errs = [final_errors(out, d, m) for d in dims]
+        cells = [f"${e[i]:.3f}$" for i in range(3) for e in errs]
+        print(f"    {label:24s} & " + " & ".join(cells) + r" \\")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", default="figures/e3")
@@ -395,6 +451,7 @@ def main():
     plot_correlations(args.out)
     plot_path(args.out)
     plot_dimension(args.out)
+    print_summary(args.out)
     print(f"[e3] figures in {args.out}")
 
 

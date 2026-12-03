@@ -188,7 +188,15 @@ def run_method(
     source_std is in original coordinates (it is divided by the normalisation scale).
     overrides: fields of TrainingConfig, MixtureConfig or FeedForwardConfig to change, for instance
     {"iterations": 10, "cfm_epochs": 1000, "advance_steps": 100, "hidden_size": 128, "lip_reg": 1e-3},
-    and "ode_solver": "euler" (default) or "heun" for the regeneration of the coupling.
+    and two settings of this wrapper:
+      "ode_solver": "heun" (default) or "euler" for the regeneration of the coupling;
+      "standardize": True to train in coordinates where every coordinate of X (resp. Y) is centred and
+          scaled by its mean and standard deviation over the reference and new marginals (instead of the
+          single global scale of the trainer). A product of affine maps sends separable tilts to separable
+          tilts, so the exact transfer is unchanged; source_std is converted to the new units by the
+          geometric mean of the standard deviations. Note that the learned bridges are then the OT bridges
+          of the standardized marginals, so intermediate times differ from the displacement interpolation
+          in the original coordinates (the endpoints do not).
     """
     import torch
 
@@ -207,6 +215,22 @@ def run_method(
     def as_t(a):
         return torch.as_tensor(np.asarray(a), dtype=torch.float32)
 
+    overrides = dict(overrides or {})
+    solver = overrides.pop("ode_solver", DEFAULT_SOLVER)
+    affine = None
+    if overrides.pop("standardize", False):
+        affine = _standardization(reference_pairs, new_source, new_target)
+        (mx, sx), (my, sy) = affine
+        source_std = source_std / float(np.exp(np.log(np.concatenate([sx, sy])).mean()))
+        reference_pairs = _affine_pairs(reference_pairs, affine)
+        new_source = _affine_marginal(new_source, mx, sx)
+        new_target = _affine_marginal(new_target, my, sy)
+        if callback is not None:
+            user_callback = callback
+
+            def callback(t, x, y):
+                return user_callback(t, x * sx + mx, y * sy + my)
+
     reference = FunctionalCouplingDistribution(lambda n: tuple(as_t(a) for a in reference_pairs(n)))
     src = MarginalDistribution(lambda n: as_t(new_source(n)))
     tgt = MarginalDistribution(lambda n: as_t(new_target(n)))
@@ -218,8 +242,6 @@ def run_method(
     model_kw = dict(dimension=dim, hidden_size=hidden_size, num_layers=num_layers,
                     flow_learning_rate=learning_rate, nu_learning_rate=learning_rate,
                     mu_learning_rate=learning_rate, dual_learning_rate=learning_rate, dual_l2_reg=0.0)
-    overrides = dict(overrides or {})
-    solver = overrides.pop("ode_solver", DEFAULT_SOLVER)
     for key, value in overrides.items():
         for cls, kw in ((TrainingConfig, train_kw), (MixtureConfig, method_kw), (FeedForwardConfig, model_kw)):
             if key in {f.name for f in dataclasses.fields(cls)}:
@@ -242,12 +264,38 @@ def run_method(
         method=MixtureMethod(method_cfg),
         device=device,
     )
+    trainer.paper_affine = affine
     t0 = time.time()
     trainer.train(retrain=True, save=None)
     x, y = trainer.current_coupling.dataset
     s = trainer.scale
-    return dict(x=x.cpu().double().numpy() * s, y=y.cpu().double().numpy() * s, rows=recorder.rows,
-                seconds=time.time() - t0, trainer=trainer)
+    x, y = x.cpu().double().numpy() * s, y.cpu().double().numpy() * s
+    if affine is not None:
+        (mx, sx), (my, sy) = affine
+        x, y = x * sx + mx, y * sy + my
+    return dict(x=x, y=y, rows=recorder.rows, seconds=time.time() - t0, trainer=trainer)
+
+
+def _standardization(reference_pairs, new_source, new_target, n: int = 20_000):
+    """Per-coordinate (mean, std) of X and of Y, pooled over the reference and the new marginals."""
+    rx, ry = reference_pairs(n)
+    X = np.concatenate([np.asarray(rx), np.asarray(new_source(n))])
+    Y = np.concatenate([np.asarray(ry), np.asarray(new_target(n))])
+    return (X.mean(0), X.std(0) + 1e-12), (Y.mean(0), Y.std(0) + 1e-12)
+
+
+def _affine_pairs(reference_pairs, affine):
+    (mx, sx), (my, sy) = affine
+
+    def sample(n):
+        x, y = reference_pairs(n)
+        return (np.asarray(x) - mx) / sx, (np.asarray(y) - my) / sy
+
+    return sample
+
+
+def _affine_marginal(sampler, m, s):
+    return lambda n: (np.asarray(sampler(n)) - m) / s
 
 
 def conditional_samples(trainer, x: np.ndarray, n_per: int, steps: Optional[int] = None) -> np.ndarray:
@@ -262,10 +310,14 @@ def conditional_samples(trainer, x: np.ndarray, n_per: int, steps: Optional[int]
     model = trainer.strategy.get_flow(0, device)[0]
     model.eval()
     x = np.atleast_2d(x)
+    affine = getattr(trainer, "paper_affine", None)
+    if affine is not None:
+        x = (x - affine[0][0]) / affine[0][1]
     xin = torch.as_tensor(np.repeat(x, n_per, axis=0) / s, dtype=torch.float32, device=device)
     steps = steps or max(trainer.config.advance_steps, 50)
     out = trainer.flow_matching.evolve(xin, model, num_steps=steps, extend=True)[:, : x.shape[1]]
-    return out.cpu().double().numpy().reshape(len(x), n_per, x.shape[1]) * s
+    y = out.cpu().double().numpy().reshape(len(x), n_per, x.shape[1]) * s
+    return y * affine[1][1] + affine[1][0] if affine is not None else y
 
 
 def rows_to_arrays(rows: List[Dict[str, float]]) -> Dict[str, np.ndarray]:
